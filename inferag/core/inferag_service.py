@@ -2,33 +2,51 @@ from typing import List, Dict, Any, Optional
 from inferag.core.base import SearchResult
 from inferag.search.engines.searxng_engine import SearXNGEngine
 from inferag.agents.ollama_client import OllamaClient
+from inferag.retrieval.document_retriever import DocumentRetriever
+from inferag.settings import DOCUMENTS_DB
+from inferag.storage.document_store import DocumentStore
 
 
 class InferagService:
     def __init__(self, search_engine: Optional[SearXNGEngine] = None, 
-                 llm_client: Optional[OllamaClient] = None):
+                 llm_client: Optional[OllamaClient] = None,
+                 document_store: Optional[DocumentStore] = None):
         self.search_engine = search_engine or SearXNGEngine()
         self.llm_client = llm_client or OllamaClient()
+        self.document_store = document_store or DocumentStore(DOCUMENTS_DB)
+        self.document_retriever = DocumentRetriever(self.document_store, self.llm_client)
     
     async def search(self, query: str, include_answer: bool = True, 
                     include_raw_content: bool = False, max_results: int = 10,
                     include_domains: Optional[List[str]] = None,
-                    exclude_domains: Optional[List[str]] = None) -> Dict[str, Any]:
+                    exclude_domains: Optional[List[str]] = None,
+                    web_search: bool = False,
+                    document_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         
         try:
-            search_results = await self.search_engine.search(
-                query, max_results=max_results
+            search_results = await self.document_retriever.retrieve(
+                query, top_k=max_results, document_ids=document_ids
             )
+            if web_search:
+                search_results += await self.search_engine.search(
+                    query, max_results=max_results
+                )
             
             formatted_results = []
             for result in search_results:
+                is_document = "document_id" in result.metadata
                 formatted_result = {
+                    "source": "document" if is_document else "web",
                     "title": result.title,
                     "url": result.url,
                     "content": result.content,
                     "score": result.score,
-                    "published_date": result.metadata.get("publishedDate"),
                 }
+                if is_document:
+                    formatted_result["document_id"] = result.metadata["document_id"]
+                    formatted_result["page"] = result.metadata["page"]
+                else:
+                    formatted_result["published_date"] = result.metadata.get("publishedDate")
                 
                 if include_raw_content:
                     formatted_result["raw_content"] = result.content
@@ -46,7 +64,7 @@ class InferagService:
             
             if include_answer and formatted_results:
                 try:
-                    answer = await self.llm_client.summarize_search_results(
+                    answer = await self.llm_client.answer_from_sources(
                         query, formatted_results
                     )
                     response_data["answer"] = answer
@@ -58,6 +76,13 @@ class InferagService:
                     
                 except Exception as e:
                     response_data["answer"] = f"Error generating answer: {str(e)}"
+            
+            elif include_answer:
+                response_data["answer"] = (
+                    "No results found." if web_search else
+                    "No documents to answer from. Upload files to /documents "
+                    "or set web_search to true."
+                )
             
             return response_data
             
@@ -76,15 +101,15 @@ class InferagService:
                                           answer: str) -> List[str]:
         try:
             prompt = (
-                f"Based on the original query '{original_query}' and this answer:\\n\\n"
-                f"{answer}\\n\\n"
+                f"Based on the original query '{original_query}' and this answer:\n\n"
+                f"{answer}\n\n"
                 f"Generate 3 relevant follow-up questions that a user might ask. "
                 f"Return only the questions, one per line, without numbering."
             )
             
             response = await self.llm_client.generate(prompt)
             questions = [
-                q.strip() for q in response.get("response", "").split("\\n")
+                q.strip() for q in response.get("response", "").split("\n")
                 if q.strip() and not q.strip().startswith(("1.", "2.", "3.", "-", "*"))
             ]
             
@@ -95,6 +120,8 @@ class InferagService:
     
     async def qna_search(self, query: str, **kwargs) -> Dict[str, Any]:
         result = await self.search(query, include_answer=True, **kwargs)
+        if result.get("error"):
+            raise Exception(result["error"])
         
         return {
             "query": query,

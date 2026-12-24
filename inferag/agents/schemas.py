@@ -1,12 +1,14 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from inferag.core.base import SearchResult
 
 class SearchRequest(BaseModel):
     query: str
+    web_search: bool = False
+    document_ids: Optional[List[str]] = None  # None searches all documents
     include_answer: bool = True
     include_raw_content: bool = False
-    max_results: int = 10
+    max_results: int = Field(10, ge=1)
     include_domains: Optional[List[str]] = None
     exclude_domains: Optional[List[str]] = None
 
@@ -21,7 +23,9 @@ class SearchResponse(BaseModel):
 
 class QnARequest(BaseModel):
     query: str
-    max_results: int = 10
+    web_search: bool = False
+    document_ids: Optional[List[str]] = None  # None searches all documents
+    max_results: int = Field(10, ge=1)
 
 class QnAResponse(BaseModel):
     query: str
@@ -36,3 +40,18 @@ class ExtractRequest(BaseModel):
 
 class ExtractResponse(BaseModel):
     results: List[Dict[str, Any]]
+
+class DocumentInfo(BaseModel):
+    id: str
+    filename: str
+    size: int
+    chunks: int
+    created_at: str
+
+class UploadError(BaseModel):
+    filename: str
+    error: str
+
+class UploadResponse(BaseModel):
+    documents: List[DocumentInfo]
+    errors: List[UploadError] = []
