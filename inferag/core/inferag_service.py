@@ -1,22 +1,27 @@
 from typing import List, Dict, Any, Optional
-from inferag.core.base import SearchResult
+import httpx
+from inferag.core.base import BaseSearchEngine
+from inferag.search.engines.openrouter_engine import OpenRouterSearchEngine
 from inferag.search.engines.searxng_engine import SearXNGEngine
-from inferag.agents.ollama_client import OllamaClient
+from inferag.agents.openrouter_client import OpenRouterClient
 from inferag.retrieval.document_retriever import DocumentRetriever
-from inferag.settings import DOCUMENTS_DB
+from inferag.settings import DATABASE_URL, SEARCH_TIMEOUT, SEARXNG_URL
 from inferag.storage.document_store import DocumentStore
 
 
 class InferagService:
-    def __init__(self, search_engine: Optional[SearXNGEngine] = None, 
-                 llm_client: Optional[OllamaClient] = None,
+    def __init__(self, search_engine: Optional[BaseSearchEngine] = None, 
+                 llm_client: Optional[OpenRouterClient] = None,
                  document_store: Optional[DocumentStore] = None):
-        self.search_engine = search_engine or SearXNGEngine()
-        self.llm_client = llm_client or OllamaClient()
-        self.document_store = document_store or DocumentStore(DOCUMENTS_DB)
+        self.llm_client = llm_client or OpenRouterClient()
+        self.search_engine = search_engine or (
+            SearXNGEngine() if SEARXNG_URL else OpenRouterSearchEngine(self.llm_client)
+        )
+        self.http = httpx.AsyncClient(timeout=SEARCH_TIMEOUT)
+        self.document_store = document_store or DocumentStore(DATABASE_URL)
         self.document_retriever = DocumentRetriever(self.document_store, self.llm_client)
     
-    async def search(self, query: str, include_answer: bool = True, 
+    async def search(self, query: str, user_id: str, include_answer: bool = True,
                     include_raw_content: bool = False, max_results: int = 10,
                     include_domains: Optional[List[str]] = None,
                     exclude_domains: Optional[List[str]] = None,
@@ -25,11 +30,12 @@ class InferagService:
         
         try:
             search_results = await self.document_retriever.retrieve(
-                query, top_k=max_results, document_ids=document_ids
+                query, top_k=max_results, user_id=user_id, document_ids=document_ids
             )
             if web_search:
                 search_results += await self.search_engine.search(
-                    query, max_results=max_results
+                    query, max_results=max_results,
+                    include_domains=include_domains, exclude_domains=exclude_domains
                 )
             
             formatted_results = []
@@ -107,9 +113,9 @@ class InferagService:
                 f"Return only the questions, one per line, without numbering."
             )
             
-            response = await self.llm_client.generate(prompt)
+            response = await self.llm_client.chat(prompt)
             questions = [
-                q.strip() for q in response.get("response", "").split("\n")
+                q.strip() for q in (response.get("content") or "").split("\n")
                 if q.strip() and not q.strip().startswith(("1.", "2.", "3.", "-", "*"))
             ]
             
@@ -137,8 +143,7 @@ class InferagService:
         
         for url in urls:
             try:
-                session = await self.search_engine._get_session()
-                response = await session.get(url)
+                response = await self.http.get(url)
                 response.raise_for_status()
                 
                 from bs4 import BeautifulSoup
@@ -171,3 +176,4 @@ class InferagService:
     async def close(self):
         await self.search_engine.close()
         await self.llm_client.close()
+        await self.http.aclose()

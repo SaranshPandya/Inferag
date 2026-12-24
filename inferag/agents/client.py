@@ -5,9 +5,13 @@ import httpx
 from .schemas import SearchResponse, UploadResponse
 
 class InferagClient:
-    def __init__(self, base_url: str = "http://localhost:8000"):
+    def __init__(self, base_url: str = "http://localhost:8001",
+                 access_token: Optional[str] = None):
         self.base_url = base_url
-        self.client = httpx.AsyncClient(timeout=300)
+        self.client = httpx.AsyncClient(
+            timeout=300,
+            headers={"Authorization": f"Bearer {access_token}"} if access_token else {},
+        )
 
     async def search(self, query: str, web_search: bool = False,
                      document_ids: Optional[List[str]] = None) -> SearchResponse:

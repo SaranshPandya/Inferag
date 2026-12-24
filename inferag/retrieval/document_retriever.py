@@ -2,9 +2,7 @@ import asyncio
 import hashlib
 from typing import Any, Dict, List, Optional
 
-import numpy as np
-
-from inferag.agents.ollama_client import OllamaClient
+from inferag.agents.openrouter_client import OpenRouterClient
 from inferag.core.base import BaseRetriever, SearchResult
 from inferag.extraction.chunker import chunk_text
 from inferag.extraction.file_extractor import ExtractionError, extract_file
@@ -16,23 +14,23 @@ EMBED_BATCH_SIZE = 32
 class DocumentRetriever(BaseRetriever):
     """Ingests uploaded files and finds the passages relevant to a query."""
 
-    def __init__(self, store: DocumentStore, llm_client: OllamaClient):
+    def __init__(self, store: DocumentStore, llm_client: OpenRouterClient):
         self.store = store
         self.llm_client = llm_client
 
-    async def ingest(self, filename: str, data: bytes) -> Dict[str, Any]:
+    async def ingest(self, user_id: str, filename: str, data: bytes) -> Dict[str, Any]:
         chunks = await asyncio.to_thread(self._extract_chunks, filename, data)
 
         vectors: List[List[float]] = []
         for i in range(0, len(chunks), EMBED_BATCH_SIZE):
             batch = [content for _, content in chunks[i:i + EMBED_BATCH_SIZE]]
-            vectors.extend(await self.llm_client.embed(batch, kind="document"))
+            vectors.extend(await self.llm_client.embed(batch))
 
         # The id is the content hash, so uploading a file again replaces it.
         document_id = hashlib.sha256(data).hexdigest()[:16]
-        return await asyncio.to_thread(
-            self.store.save, document_id, filename, len(data),
-            self.llm_client.embed_model, chunks, _normalize(vectors),
+        return await self.store.save(
+            user_id, document_id, filename, len(data),
+            self.llm_client.embed_model, chunks, vectors,
         )
 
     @staticmethod
@@ -46,9 +44,9 @@ class DocumentRetriever(BaseRetriever):
             raise ExtractionError("No text found in file")
         return chunks
 
-    async def retrieve(self, query: str, top_k: int = 10,
+    async def retrieve(self, query: str, top_k: int = 10, *, user_id: str,
                        document_ids: Optional[List[str]] = None) -> List[SearchResult]:
-        documents = await asyncio.to_thread(self.store.list)
+        documents = await self.store.list(user_id)
         if document_ids is not None:
             missing = set(document_ids) - {d["id"] for d in documents}
             if missing:
@@ -66,9 +64,9 @@ class DocumentRetriever(BaseRetriever):
                 f"'{self.llm_client.embed_model}', upload them again: {', '.join(stale)}"
             )
 
-        vector = _normalize(await self.llm_client.embed([query], kind="query"))[0]
-        matches = await asyncio.to_thread(
-            self.store.search, vector, [d["id"] for d in documents], top_k
+        vector = (await self.llm_client.embed([query]))[0]
+        matches = await self.store.search(
+            user_id, vector, [d["id"] for d in documents], top_k
         )
         return [
             SearchResult(
@@ -80,9 +78,3 @@ class DocumentRetriever(BaseRetriever):
             )
             for m in matches
         ]
-
-
-def _normalize(vectors: List[List[float]]) -> np.ndarray:
-    matrix = np.array(vectors, dtype=np.float32)
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    return matrix / np.where(norms == 0, 1, norms)

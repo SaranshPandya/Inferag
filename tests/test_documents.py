@@ -1,56 +1,88 @@
-"""End-to-end API tests; only Ollama and SearXNG's HTTP endpoints are faked."""
+"""End-to-end API tests on a real Postgres; only OpenRouter's HTTP API is faked."""
 import io
 import json
+import os
 import re
+import time
 
 import httpx
+import jwt
+import psycopg
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from docx import Document
 from fastapi.testclient import TestClient
 
-from inferag.agents.ollama_client import OllamaClient
-from inferag.api import app as app_module
+from inferag.agents.openrouter_client import OpenRouterClient
+from inferag.api import app as app_module, auth
 from inferag.core.inferag_service import InferagService
 from inferag.extraction.chunker import chunk_text
-from inferag.search.engines.searxng_engine import SearXNGEngine
 from inferag.storage.document_store import DocumentStore
 
+DATABASE_URL = os.getenv(
+    "TEST_DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/postgres"
+)
+ISSUER = "https://project.supabase.co/auth/v1"
+KEY = ec.generate_private_key(ec.SECP256R1())
 VOCABULARY = ["refund", "days", "whale", "ocean", "revenue"]
 
 
+def token(user="alice", key=KEY, **claims):
+    return jwt.encode(
+        {"sub": user, "aud": "authenticated", "iss": ISSUER, "exp": time.time() + 60, **claims},
+        key, algorithm="ES256", headers={"kid": "k1"},
+    )
+
+
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(monkeypatch):
+    with psycopg.connect(DATABASE_URL) as db:
+        db.execute("DROP SCHEMA IF EXISTS inferag CASCADE")
     calls = []
 
     def handler(request):
         path = request.url.path
-        body = json.loads(request.content) if request.content else {}
-        calls.append((path, body))
-        if path == "/api/embed":
-            return httpx.Response(200, json={"embeddings": [
-                [0.01] + [float(len(re.findall(word, text.lower()))) for word in VOCABULARY]
-                for text in body["input"]
-            ]})
-        if path == "/api/generate":
-            return httpx.Response(200, json={"response": "One?\nTwo?\nThree?"})
-        return httpx.Response(200, json={"results": [
-            {"url": "https://example.com", "title": "Web", "content": "web content"}
-        ]})
+        body = json.loads(request.content)
+        assert request.headers["authorization"] == "Bearer key"
+        if path == "/api/v1/embeddings":
+            calls.append(("embed", body))
+            return httpx.Response(200, json={"data": [
+                {"index": i, "embedding": [0.01] + [
+                    float(len(re.findall(word, text.lower()))) for word in VOCABULARY
+                ]}
+                for i, text in enumerate(body["input"])
+            ][::-1]})
+        message = {"content": "One?\nTwo?\nThree?"}
+        if body.get("tools"):
+            calls.append(("web", body))
+            citation = {"url": "https://example.com", "title": "Web", "content": "web content"}
+            message["annotations"] = [{"type": "url_citation", "url_citation": citation}] * 2
+        else:
+            calls.append(("chat", body))
+        return httpx.Response(200, json={"choices": [{"message": message}]})
 
-    def session():
-        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
-
-    llm = OllamaClient("http://ollama", embed_model="nomic-embed-text")
-    llm.session = session()
-    engine = SearXNGEngine("http://searxng")
-    engine.session = session()
-    service = InferagService(engine, llm, DocumentStore(str(tmp_path / "docs.db")))
+    llm = OpenRouterClient("key", "some/model", "some/embed-model")
+    llm.session = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    service = InferagService(llm_client=llm, document_store=DocumentStore(DATABASE_URL))
     monkeypatch.setattr(app_module, "inferag_service", service)
-    return TestClient(app_module.app), service, calls
+
+    jwks = jwt.PyJWKClient(f"{ISSUER}/.well-known/jwks.json")
+    jwk = jwt.algorithms.ECAlgorithm.to_jwk(KEY.public_key(), as_dict=True)
+    monkeypatch.setattr(jwks, "fetch_data", lambda: {"keys": [{**jwk, "kid": "k1", "use": "sig"}]})
+    monkeypatch.setattr(auth, "AUTH_DISABLED", False)
+    monkeypatch.setattr(auth, "issuer", ISSUER)
+    monkeypatch.setattr(auth, "jwks_client", jwks)
+
+    client = TestClient(app_module.app, headers={"Authorization": f"Bearer {token()}"})
+    return client, service, calls
 
 
 def upload(client, *files):
     return client.post("/documents", files=[("files", f) for f in files])
+
+
+def first_prompt(calls):
+    return next(body["messages"][-1]["content"] for kind, body in calls if kind == "chat")
 
 
 def test_answers_from_documents_without_web(env):
@@ -66,8 +98,8 @@ def test_answers_from_documents_without_web(env):
         assert {r["source"] for r in data["results"]} == {"document"}
         assert data["follow_up_questions"] == ["One?", "Two?", "Three?"]
 
-    assert "/search" not in [path for path, _ in calls]
-    prompt = next(body["prompt"] for path, body in calls if path == "/api/generate")
+    assert "web" not in [kind for kind, _ in calls]
+    prompt = first_prompt(calls)
     assert "[1] Uploaded document: policy.txt\nRefund within 30 days." in prompt
 
 
@@ -76,7 +108,7 @@ def test_web_search_toggle_adds_web_results(env):
     upload(client, ("policy.txt", b"Refund within 30 days."))
     data = client.post("/qna", json={"query": "refund", "web_search": True}).json()
     assert [r["source"] for r in data["results"]] == ["document", "web"]
-    prompt = next(body["prompt"] for path, body in calls if path == "/api/generate")
+    prompt = first_prompt(calls)
     assert "[2] Web page: Web (https://example.com)" in prompt
 
 
@@ -126,6 +158,47 @@ def test_changed_embedding_model_is_an_error(env):
     response = client.post("/qna", json={"query": "refund"})
     assert response.status_code == 500
     assert "upload them again: a.txt" in response.json()["detail"]
+
+
+def test_users_are_separate(env):
+    client, _, _ = env
+    document_id = upload(client, ("a.txt", b"refund")).json()["documents"][0]["id"]
+    bob = {"Authorization": f"Bearer {token('bob')}"}
+    assert client.get("/documents", headers=bob).json() == []
+    assert client.delete(f"/documents/{document_id}", headers=bob).status_code == 404
+    data = client.post("/qna", json={"query": "refund"}, headers=bob).json()
+    assert data["results"] == []
+    assert len(client.get("/documents").json()) == 1
+
+
+@pytest.mark.parametrize("bad", [
+    None, "junk", token(exp=1), token(aud="other"), token(iss="https://evil"),
+    token(key=ec.generate_private_key(ec.SECP256R1())),
+    jwt.encode({"sub": "alice"}, "x" * 32, algorithm="HS256", headers={"kid": "k1"}),
+])
+def test_bad_logins_are_rejected(env, bad):
+    client, _, calls = env
+    client.headers.pop("Authorization")
+    headers = {"Authorization": f"Bearer {bad}"} if bad else {}
+    for method, path, body in [
+        ("GET", "/documents", None), ("DELETE", "/documents/x", None),
+        ("POST", "/qna", {"query": "x"}), ("POST", "/search", {"query": "x"}),
+        ("POST", "/extract", {"urls": []}),
+    ]:
+        assert client.request(method, path, json=body, headers=headers).status_code == 401
+    files = [("files", ("a.txt", b"x"))]
+    assert client.post("/documents", files=files, headers=headers).status_code == 401
+    assert calls == []
+
+
+def test_openrouter_errors_are_reported(env):
+    client, service, _ = env
+    service.llm_client.session = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"error": {"code": 402, "message": "No credits"}})
+    ))
+    response = upload(client, ("a.txt", b"refund"))
+    assert response.status_code == 500
+    assert "No credits" in response.json()["detail"]
 
 
 def test_docx_and_pdf(env):

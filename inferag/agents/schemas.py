@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from inferag.core.base import SearchResult
@@ -8,7 +9,7 @@ class SearchRequest(BaseModel):
     document_ids: Optional[List[str]] = None  # None searches all documents
     include_answer: bool = True
     include_raw_content: bool = False
-    max_results: int = Field(10, ge=1)
+    max_results: int = Field(10, ge=1, le=20)
     include_domains: Optional[List[str]] = None
     exclude_domains: Optional[List[str]] = None
 
@@ -25,7 +26,7 @@ class QnARequest(BaseModel):
     query: str
     web_search: bool = False
     document_ids: Optional[List[str]] = None  # None searches all documents
-    max_results: int = Field(10, ge=1)
+    max_results: int = Field(10, ge=1, le=20)
 
 class QnAResponse(BaseModel):
     query: str
@@ -46,7 +47,7 @@ class DocumentInfo(BaseModel):
     filename: str
     size: int
     chunks: int
-    created_at: str
+    created_at: datetime
 
 class UploadError(BaseModel):
     filename: str

@@ -7,8 +7,8 @@ from inferag.settings import SEARXNG_URL, SEARCH_TIMEOUT, MAX_SEARCH_RESULTS
 
 
 class SearXNGEngine(BaseSearchEngine):
-    def __init__(self, base_url: Optional[str] = SEARXNG_URL):
-        self.base_url = (base_url or '').rstrip('/')
+    def __init__(self, base_url: str = SEARXNG_URL):
+        self.base_url = base_url.rstrip('/')
         self.session = None
     
     async def _get_session(self) -> httpx.AsyncClient:
@@ -17,9 +17,6 @@ class SearXNGEngine(BaseSearchEngine):
         return self.session
     
     async def search(self, query: str, **kwargs) -> List[SearchResult]:
-        if not self.base_url:
-            raise Exception("Web search needs SEARXNG_URL to be set")
-
         max_results = kwargs.get('max_results', MAX_SEARCH_RESULTS)
         categories = kwargs.get('categories', 'general')
         format_type = kwargs.get('format', 'json')

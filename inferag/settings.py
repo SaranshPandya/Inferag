@@ -3,18 +3,23 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# API_KEY = os.getenv("INFERAG_API_KEY")
+# Postgres with pgvector
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-# Only needed for requests that turn web_search on
+# Users log in through this Supabase project
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+# For local development only: treats every request as one user
+AUTH_DISABLED = os.getenv("AUTH_DISABLED", "").lower() == "true"
+
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL")
+OPENROUTER_EMBED_MODEL = os.getenv("OPENROUTER_EMBED_MODEL", "openai/text-embedding-3-small")
+LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "120"))
+
+# Optional: search the web with this SearXNG server instead of OpenRouter
 SEARXNG_URL = os.getenv("SEARXNG_URL")
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
-OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
-
-DOCUMENTS_DB = os.getenv("DOCUMENTS_DB", "data/documents.db")
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "25"))
-
 MAX_SEARCH_RESULTS = int(os.getenv("MAX_SEARCH_RESULTS", "10"))
 SEARCH_TIMEOUT = int(os.getenv("SEARCH_TIMEOUT", "30"))
-OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "120"))
+
+# Vercel rejects requests over 4.5 MB
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "4"))

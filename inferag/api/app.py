@@ -1,6 +1,5 @@
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-import asyncio
 import time
 from typing import List
 from inferag.agents.schemas import (
@@ -8,6 +7,7 @@ from inferag.agents.schemas import (
     ExtractRequest, ExtractResponse,
     DocumentInfo, UploadError, UploadResponse
 )
+from inferag.api.auth import current_user
 from inferag.core.inferag_service import InferagService
 from inferag.extraction.file_extractor import ExtractionError
 from inferag.settings import MAX_UPLOAD_MB
@@ -20,8 +20,8 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["*"],  # safe because logins are bearer tokens, not cookies
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -42,7 +42,7 @@ async def root():
     }
 
 @app.post("/documents", response_model=UploadResponse)
-async def upload_documents(files: List[UploadFile]):
+async def upload_documents(files: List[UploadFile], user_id: str = Depends(current_user)):
     documents, errors = [], []
     
     for file in files:
@@ -51,7 +51,9 @@ async def upload_documents(files: List[UploadFile]):
             if file.size > MAX_UPLOAD_MB * 1024 * 1024:
                 raise ExtractionError(f"File is larger than {MAX_UPLOAD_MB} MB")
             documents.append(
-                await inferag_service.document_retriever.ingest(filename, await file.read())
+                await inferag_service.document_retriever.ingest(
+                    user_id, filename, await file.read()
+                )
             )
         except ExtractionError as e:
             errors.append(UploadError(filename=filename, error=str(e)))
@@ -66,21 +68,22 @@ async def upload_documents(files: List[UploadFile]):
     return UploadResponse(documents=documents, errors=errors)
 
 @app.get("/documents", response_model=List[DocumentInfo])
-async def list_documents():
-    return await asyncio.to_thread(inferag_service.document_store.list)
+async def list_documents(user_id: str = Depends(current_user)):
+    return await inferag_service.document_store.list(user_id)
 
 @app.delete("/documents/{document_id}", status_code=204)
-async def delete_document(document_id: str):
-    if not await asyncio.to_thread(inferag_service.document_store.delete, document_id):
+async def delete_document(document_id: str, user_id: str = Depends(current_user)):
+    if not await inferag_service.document_store.delete(user_id, document_id):
         raise HTTPException(status_code=404, detail="Document not found")
 
 @app.post("/search", response_model=SearchResponse)
-async def search(request: SearchRequest):
+async def search(request: SearchRequest, user_id: str = Depends(current_user)):
     start_time = time.time()
     
     try:
         result = await inferag_service.search(
             query=request.query,
+            user_id=user_id,
             include_answer=request.include_answer,
             include_raw_content=request.include_raw_content,
             max_results=request.max_results,
@@ -102,12 +105,13 @@ async def search(request: SearchRequest):
         )
 
 @app.post("/qna", response_model=QnAResponse)
-async def qna_search(request: QnARequest):
+async def qna_search(request: QnARequest, user_id: str = Depends(current_user)):
     start_time = time.time()
     
     try:
         result = await inferag_service.qna_search(
             query=request.query,
+            user_id=user_id,
             max_results=request.max_results,
             web_search=request.web_search,
             document_ids=request.document_ids
@@ -123,7 +127,7 @@ async def qna_search(request: QnARequest):
         )
 
 @app.post("/extract", response_model=ExtractResponse)
-async def extract_content(request: ExtractRequest):
+async def extract_content(request: ExtractRequest, user_id: str = Depends(current_user)):
     try:
         results = await inferag_service.extract_content(request.urls)
         return ExtractResponse(results=results)

@@ -1,107 +1,136 @@
-import sqlite3
-from contextlib import closing
-from pathlib import Path
+import logging
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
+import psycopg
+from psycopg.rows import dict_row
 
+logger = logging.getLogger(__name__)
+
+# A schema of its own keeps these tables apart from the frontend's. Row level
+# security without policies also blocks Supabase's public Data API from them.
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS documents (
-    id TEXT PRIMARY KEY,
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE SCHEMA IF NOT EXISTS inferag;
+CREATE TABLE IF NOT EXISTS inferag.documents (
+    user_id TEXT NOT NULL,
+    id TEXT NOT NULL,
     filename TEXT NOT NULL,
     size INTEGER NOT NULL,
     embed_model TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, id)
 );
-CREATE TABLE IF NOT EXISTS chunks (
-    id INTEGER PRIMARY KEY,
-    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS inferag.chunks (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     page INTEGER,
     content TEXT NOT NULL,
-    embedding BLOB NOT NULL
+    embedding vector NOT NULL,
+    FOREIGN KEY (user_id, document_id)
+        REFERENCES inferag.documents (user_id, id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS chunks_document_id ON chunks(document_id);
+CREATE INDEX IF NOT EXISTS chunks_document ON inferag.chunks (user_id, document_id);
+ALTER TABLE inferag.documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE inferag.chunks ENABLE ROW LEVEL SECURITY;
 """
 
 DOCUMENT_QUERY = """
 SELECT d.id, d.filename, d.size, d.embed_model, d.created_at, COUNT(c.id) AS chunks
-FROM documents d LEFT JOIN chunks c ON c.document_id = d.id
+FROM inferag.documents d
+LEFT JOIN inferag.chunks c ON c.user_id = d.user_id AND c.document_id = d.id
+WHERE d.user_id = %s
 """
 
 
 class DocumentStore:
-    """Documents, their chunks and embeddings, in one SQLite file.
+    """Each user's documents, chunks and embeddings, in Postgres with pgvector."""
 
-    Methods are blocking and open their own connection, so they are safe to
-    run in worker threads.
-    """
+    def __init__(self, database_url: Optional[str]):
+        self.database_url = database_url
+        self._schema_ready = False
 
-    def __init__(self, path: str):
-        self.path = path
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as db:
-            db.executescript(SCHEMA)
+    @asynccontextmanager
+    async def _connect(self):
+        """Open a connection and run the block in one transaction."""
+        if not self.database_url:
+            raise Exception("DATABASE_URL is not set")
+        try:
+            # prepare_threshold=None: transaction poolers don't support prepared statements
+            async with await psycopg.AsyncConnection.connect(
+                self.database_url, row_factory=dict_row, prepare_threshold=None,
+                connect_timeout=10,
+            ) as db:
+                if not self._schema_ready:
+                    async with db.transaction():
+                        # Several instances can start at once.
+                        await db.execute("SELECT pg_advisory_xact_lock(724186)")
+                        await db.execute(SCHEMA)
+                    self._schema_ready = True
+                yield db
+        except psycopg.Error as e:
+            # Driver messages name the host and user, so keep them out of responses.
+            logger.exception("Database error")
+            raise Exception("Database error, see the server log") from e
 
-    def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys = ON")
-        return db
-
-    def save(self, document_id: str, filename: str, size: int, embed_model: str,
-             chunks: List[Tuple[Optional[int], str]], embeddings: np.ndarray) -> Dict[str, Any]:
+    async def save(self, user_id: str, document_id: str, filename: str, size: int,
+                   embed_model: str, chunks: List[Tuple[Optional[int], str]],
+                   embeddings: List[List[float]]) -> Dict[str, Any]:
         """Store a document, replacing any existing one with the same id."""
-        with closing(self._connect()) as db, db:
-            db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
-            db.execute(
-                "INSERT INTO documents (id, filename, size, embed_model) VALUES (?, ?, ?, ?)",
-                (document_id, filename, size, embed_model),
+        async with self._connect() as db:
+            await db.execute(
+                "DELETE FROM inferag.documents WHERE user_id = %s AND id = %s",
+                (user_id, document_id),
             )
-            db.executemany(
-                "INSERT INTO chunks (document_id, page, content, embedding) VALUES (?, ?, ?, ?)",
-                [
-                    (document_id, page, content, vector.astype(np.float32).tobytes())
-                    for (page, content), vector in zip(chunks, embeddings, strict=True)
-                ],
+            await db.execute(
+                "INSERT INTO inferag.documents (user_id, id, filename, size, embed_model) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (user_id, document_id, filename, size, embed_model),
             )
-            row = db.execute(
-                DOCUMENT_QUERY + "WHERE d.id = ? GROUP BY d.id", (document_id,)
-            ).fetchone()
-            return dict(row)
+            async with db.cursor() as cursor:
+                await cursor.executemany(
+                    "INSERT INTO inferag.chunks (user_id, document_id, page, content, embedding) "
+                    "VALUES (%s, %s, %s, %s, %s::vector)",
+                    [
+                        (user_id, document_id, page, content, str(vector))
+                        for (page, content), vector in zip(chunks, embeddings, strict=True)
+                    ],
+                )
+            cursor = await db.execute(
+                DOCUMENT_QUERY + "AND d.id = %s GROUP BY d.user_id, d.id",
+                (user_id, document_id),
+            )
+            return await cursor.fetchone()
 
-    def list(self) -> List[Dict[str, Any]]:
-        with closing(self._connect()) as db:
-            rows = db.execute(DOCUMENT_QUERY + "GROUP BY d.id ORDER BY d.created_at DESC, d.filename")
-            return [dict(row) for row in rows]
+    async def list(self, user_id: str) -> List[Dict[str, Any]]:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                DOCUMENT_QUERY + "GROUP BY d.user_id, d.id ORDER BY d.created_at DESC, d.filename",
+                (user_id,),
+            )
+            return await cursor.fetchall()
 
-    def delete(self, document_id: str) -> bool:
-        with closing(self._connect()) as db, db:
-            return db.execute("DELETE FROM documents WHERE id = ?", (document_id,)).rowcount > 0
+    async def delete(self, user_id: str, document_id: str) -> bool:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "DELETE FROM inferag.documents WHERE user_id = %s AND id = %s",
+                (user_id, document_id),
+            )
+            return cursor.rowcount > 0
 
-    def search(self, query_embedding: np.ndarray, document_ids: List[str],
-               top_k: int) -> List[Dict[str, Any]]:
-        """Return the chunks closest to the query. Embeddings must be unit length."""
-        placeholders = ",".join("?" * len(document_ids))
-        with closing(self._connect()) as db:
-            rows = db.execute(
-                f"SELECT id, embedding FROM chunks WHERE document_id IN ({placeholders})",
-                document_ids,
-            ).fetchall()
-            if not rows:
-                return []
-
-            matrix = np.frombuffer(
-                b"".join(row["embedding"] for row in rows), dtype=np.float32
-            ).reshape(len(rows), -1)
-            scores = matrix @ query_embedding.astype(np.float32)
-
-            results = []
-            for index in np.argsort(-scores)[:top_k]:
-                row = db.execute(
-                    "SELECT c.document_id, c.page, c.content, d.filename "
-                    "FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ?",
-                    (rows[index]["id"],),
-                ).fetchone()
-                if row:
-                    results.append({**dict(row), "score": float(scores[index])})
-            return results
+    async def search(self, user_id: str, query_embedding: List[float],
+                     document_ids: List[str], top_k: int) -> List[Dict[str, Any]]:
+        """Return the user's chunks closest to the query, best first."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT c.document_id, c.page, c.content, d.filename, "
+                "       1 - (c.embedding <=> %(query)s::vector) AS score "
+                "FROM inferag.chunks c "
+                "JOIN inferag.documents d ON d.user_id = c.user_id AND d.id = c.document_id "
+                "WHERE c.user_id = %(user)s AND c.document_id = ANY(%(ids)s) "
+                "ORDER BY c.embedding <=> %(query)s::vector LIMIT %(top_k)s",
+                {"query": str(query_embedding), "user": user_id,
+                 "ids": document_ids, "top_k": top_k},
+            )
+            return await cursor.fetchall()
