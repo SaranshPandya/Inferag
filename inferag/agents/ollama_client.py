@@ -2,13 +2,18 @@ import asyncio
 import json
 from typing import List, Dict, Any, Optional, AsyncGenerator
 import httpx
-from inferag.settings import OLLAMA_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT
+from inferag.settings import OLLAMA_URL, OLLAMA_MODEL, OLLAMA_EMBED_MODEL, OLLAMA_TIMEOUT
+
+MAX_SOURCES_PER_KIND = 5
+ANSWER_CONTEXT_TOKENS = 8192
 
 
 class OllamaClient:
-    def __init__(self, base_url: str = OLLAMA_URL, model: str = OLLAMA_MODEL):
+    def __init__(self, base_url: str = OLLAMA_URL, model: str = OLLAMA_MODEL,
+                 embed_model: str = OLLAMA_EMBED_MODEL):
         self.base_url = base_url.rstrip('/')
         self.model = model
+        self.embed_model = embed_model
         self.session = None
     
     async def _get_session(self) -> httpx.AsyncClient:
@@ -115,45 +120,63 @@ class OllamaClient:
             "model": self.model
         }
     
-    async def summarize_search_results(self, query: str, search_results: List[Dict[str, Any]]) -> str:
-        context = "\\n\\n".join([
-            f"Title: {result.get('title', 'N/A')}\\n"
-            f"URL: {result.get('url', 'N/A')}\\n"
-            f"Content: {result.get('content', 'N/A')[:500]}..."
-            for result in search_results[:5]
-        ])
-        
+    async def embed(self, texts: List[str], kind: str) -> List[List[float]]:
+        """Embed texts; `kind` is "document" for stored text or "query" for a question."""
+        if self.embed_model.startswith("nomic-embed-text"):
+            # nomic models are trained with these task prefixes
+            texts = [f"search_{kind}: {text}" for text in texts]
+
+        try:
+            session = await self._get_session()
+            response = await session.post(
+                f"{self.base_url}/api/embed",
+                json={"model": self.embed_model, "input": texts}
+            )
+            if response.status_code == 404:
+                raise Exception(
+                    f"Embedding model '{self.embed_model}' not found, "
+                    f"run: ollama pull {self.embed_model}"
+                )
+            response.raise_for_status()
+            return response.json()["embeddings"]
+        except httpx.HTTPError as e:
+            raise Exception(f"Ollama embedding failed: {e or type(e).__name__}")
+
+    async def answer_from_sources(self, query: str, results: List[Dict[str, Any]]) -> str:
+        """Answer from the best document passages and web results.
+
+        Citations like [2] are 1-based positions in `results`.
+        """
+        used = {"document": 0, "web": 0}
+        sources = []
+        for number, result in enumerate(results, start=1):
+            kind = result["source"]
+            if used[kind] == MAX_SOURCES_PER_KIND:
+                continue
+            used[kind] += 1
+
+            content = result["content"]
+            if kind == "document":
+                page = f", page {result['page']}" if result.get("page") else ""
+                header = f"[{number}] Uploaded document: {result['title']}{page}"
+            else:
+                header = f"[{number}] Web page: {result['title']} ({result['url']})"
+                content = content[:500]
+            sources.append(f"{header}\n{content}")
+
         system_prompt = (
-            "You are a helpful AI assistant that summarizes search results. "
-            "Provide a comprehensive and accurate summary based on the search results provided."
+            "You are a helpful AI assistant that answers questions using only the "
+            "numbered sources provided. Cite the sources you use, like [1]. If the "
+            "sources don't contain the answer, say so clearly instead of guessing."
         )
-        
-        prompt = (
-            f"Query: {query}\\n\\n"
-            f"Search Results:\\n{context}\\n\\n"
-            f"Please provide a comprehensive summary that answers the user's query "
-            f"based on the search results above. Be factual and cite relevant information."
+        prompt = "Sources:\n\n" + "\n\n".join(sources) + f"\n\nQuestion: {query}"
+
+        # Ollama silently truncates prompts beyond its small default context.
+        response = await self.generate(
+            prompt, system_prompt, options={"num_ctx": ANSWER_CONTEXT_TOKENS}
         )
-        
-        response = await self.generate(prompt, system_prompt)
         return response.get("response", "")
-    
-    async def answer_question(self, question: str, context: str) -> str:
-        system_prompt = (
-            "You are a helpful AI assistant that answers questions based on provided context. "
-            "Only use information from the context provided. If the context doesn't contain "
-            "enough information to answer the question, say so clearly."
-        )
-        
-        prompt = (
-            f"Context:\\n{context}\\n\\n"
-            f"Question: {question}\\n\\n"
-            f"Please answer the question based solely on the context provided above."
-        )
-        
-        response = await self.generate(prompt, system_prompt)
-        return response.get("response", "")
-    
+
     async def close(self):
         if self.session:
             await self.session.aclose()
