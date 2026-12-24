@@ -1,8 +1,9 @@
 import asyncio
 from typing import Optional
+from uuid import UUID
 
 import jwt
-from fastapi import Depends, HTTPException
+from fastapi import Depends, Header, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from inferag.settings import AUTH_DISABLED, SUPABASE_URL
@@ -14,10 +15,18 @@ jwks_client = jwt.PyJWKClient(f"{issuer}/.well-known/jwks.json") if issuer else 
 
 async def current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
+    x_session_id: Optional[UUID] = Header(None),
 ) -> str:
-    """Return the id of the Supabase user whose access token was sent."""
+    """Return the id that owns the caller's files.
+
+    That is the Supabase user whose access token was sent or, with login off,
+    the random id the visitor's browser made up. Knowing that id gives access to
+    its files, so it must be unguessable; hence only UUIDs are accepted.
+    """
     if AUTH_DISABLED:
-        return "local"
+        if x_session_id is None:
+            raise HTTPException(status_code=400, detail="Send a random UUID as X-Session-Id")
+        return f"session:{x_session_id}"
     if jwks_client is None:
         raise HTTPException(status_code=503, detail="Login is not configured: set SUPABASE_URL")
     if credentials is None:

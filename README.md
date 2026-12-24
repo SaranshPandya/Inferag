@@ -3,8 +3,8 @@
 Upload files, then ask questions about them. Web search is off unless a request turns it on.
 
 It runs on [OpenRouter](https://openrouter.ai) for answers, embeddings and web search,
-Postgres with pgvector for documents, and Supabase for logins. Each user only sees
-their own files.
+Postgres with pgvector for documents, and optionally Supabase for logins. Each user
+only sees their own files.
 
 ## Settings
 
@@ -16,8 +16,8 @@ Environment variables, or a `.env` file locally:
 | `OPENROUTER_MODEL` | required | writes the answers; must support tool calling for web search |
 | `OPENROUTER_EMBED_MODEL` | `openai/text-embedding-3-small` | indexes the files; upload them again after changing it |
 | `DATABASE_URL` | required | tables are created on first use |
-| `SUPABASE_URL` | required | `https://<project>.supabase.co`; the project must use asymmetric JWT signing keys |
-| `AUTH_DISABLED` | `false` | `true` skips login. For local development only |
+| `SUPABASE_URL` | required for login | `https://<project>.supabase.co`; the project must use asymmetric JWT signing keys |
+| `AUTH_DISABLED` | `false` | `true` turns login off, see below |
 | `MAX_UPLOAD_MB` | `4` | per file; Vercel rejects requests over 4.5 MB in total |
 | `SEARXNG_URL` | none | searches the web with your own SearXNG instead of OpenRouter |
 
@@ -40,17 +40,23 @@ connection string (Supabase: the transaction pooler, port 6543).
 
 ## Usage
 
-Send the user's Supabase access token as `Authorization: Bearer <token>`.
+With login on, send the user's Supabase access token as `Authorization: Bearer <token>`.
+
+With `AUTH_DISABLED=true`, send a random UUID as `X-Session-Id` instead. The frontend
+should create one per browser and keep it; whoever has it can see that browser's files.
+Anyone can then use the API and spend your OpenRouter credit, so set a limit on the key.
 
 ```sh
+ID="X-Session-Id: $(uuidgen)"
+
 # Upload one or more files: PDF, DOCX, HTML, TXT, MD, CSV, JSON, ...
-curl localhost:8001/documents -F files=@report.pdf -F files=@notes.md
+curl localhost:8001/documents -H "$ID" -F files=@report.pdf -F files=@notes.md
 
 # Ask, using only your files
-curl localhost:8001/qna --json '{"query": "What was Q3 revenue?"}'
+curl localhost:8001/qna -H "$ID" --json '{"query": "What was Q3 revenue?"}'
 
 # Ask, using your files and the web
-curl localhost:8001/qna --json '{"query": "How does our Q3 compare to the market?", "web_search": true}'
+curl localhost:8001/qna -H "$ID" --json '{"query": "How does our Q3 compare to the market?", "web_search": true}'
 ```
 
 `GET /documents` lists files and `DELETE /documents/{id}` removes one. Pass

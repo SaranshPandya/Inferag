@@ -8,7 +8,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 
 # Users log in through this Supabase project
 SUPABASE_URL = os.getenv("SUPABASE_URL")
-# For local development only: treats every request as one user
+# No login: each browser is told apart by the X-Session-Id it sends
 AUTH_DISABLED = os.getenv("AUTH_DISABLED", "").lower() == "true"
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from uuid import uuid4
 
 import httpx
 import jwt
@@ -189,6 +190,20 @@ def test_bad_logins_are_rejected(env, bad):
     files = [("files", ("a.txt", b"x"))]
     assert client.post("/documents", files=files, headers=headers).status_code == 401
     assert calls == []
+
+
+def test_login_off_separates_browsers(env, monkeypatch):
+    client, _, _ = env
+    monkeypatch.setattr(auth, "AUTH_DISABLED", True)
+    client.headers.pop("Authorization")
+    assert client.get("/documents").status_code == 400
+    assert client.get("/documents", headers={"X-Session-Id": "1"}).status_code == 422
+
+    client.headers["X-Session-Id"] = str(uuid4())
+    upload(client, ("a.txt", b"refund"))
+    data = client.post("/qna", json={"query": "refund"}).json()
+    assert data["results"][0]["title"] == "a.txt"
+    assert client.get("/documents", headers={"X-Session-Id": str(uuid4())}).json() == []
 
 
 def test_openrouter_errors_are_reported(env):
