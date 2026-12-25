@@ -1,3 +1,4 @@
+import logging
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -5,6 +6,8 @@ import httpx
 from inferag.settings import (
     LLM_TIMEOUT, OPENROUTER_API_KEY, OPENROUTER_EMBED_MODEL, OPENROUTER_MODEL
 )
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://openrouter.ai/api/v1"
 MAX_SOURCES_PER_KIND = 5
@@ -37,6 +40,8 @@ class OpenRouterClient:
             data = {}
         # A provider can fail after OpenRouter has already answered with status 200.
         if response.is_error or data.get("error"):
+            # The provider's own reason is only in the metadata.
+            logger.error("OpenRouter error %s: %s", response.status_code, data.get("error"))
             message = (data.get("error") or {}).get("message", "unknown error")
             raise Exception(f"OpenRouter error {response.status_code}: {message}")
         return data

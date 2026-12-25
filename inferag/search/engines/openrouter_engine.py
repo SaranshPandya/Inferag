@@ -29,10 +29,10 @@ class OpenRouterSearchEngine(BaseSearchEngine):
             parameters["excluded_domains"] = kwargs["exclude_domains"]
 
         message = await self.llm_client.chat(
-            f"Search the web for the following, then list the relevant facts with "
-            f"their sources:\n\n{query}",
+            f"Use the web search tool to look up the following. Always search, even if "
+            f"you know the answer. Then list the relevant facts with their "
+            f"sources:\n\n{query}",
             tools=[{"type": "openrouter:web_search", "parameters": parameters}],
-            tool_choice={"type": "openrouter:web_search"},
         )
 
         results = {}
