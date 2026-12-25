@@ -1,5 +1,7 @@
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+import logging
 import time
 from typing import List
 from inferag.agents.schemas import (
@@ -11,12 +13,25 @@ from inferag.api.auth import current_user
 from inferag.core.inferag_service import InferagService
 from inferag.extraction.file_extractor import ExtractionError
 from inferag.settings import MAX_UPLOAD_MB
+from inferag.storage.document_store import StoreError
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Inferag API",
     description="Answers questions from uploaded documents and, optionally, the web",
     version="0.1.0"
 )
+
+# Must stay above the CORS middleware, which then wraps it. Browsers hide error
+# responses without CORS headers, so a crash would look like an unreachable API.
+@app.middleware("http")
+async def report_crashes(request, call_next):
+    try:
+        return await call_next(request)
+    except Exception:
+        logger.exception("Unhandled error")
+        return JSONResponse({"detail": "Internal server error"}, status_code=500)
 
 app.add_middleware(
     CORSMiddleware,
@@ -27,6 +42,10 @@ app.add_middleware(
 )
 
 inferag_service = InferagService()
+
+@app.exception_handler(StoreError)
+async def store_error(request, error):
+    return JSONResponse({"detail": str(error)}, status_code=503)
 
 @app.get("/")
 async def root():

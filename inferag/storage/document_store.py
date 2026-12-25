@@ -44,6 +44,10 @@ WHERE d.user_id = %s
 """
 
 
+class StoreError(Exception):
+    """The database can't be used; the message is safe to show to the user."""
+
+
 class DocumentStore:
     """Each user's documents, chunks and embeddings, in Postgres with pgvector."""
 
@@ -55,7 +59,7 @@ class DocumentStore:
     async def _connect(self):
         """Open a connection and run the block in one transaction."""
         if not self.database_url:
-            raise Exception("DATABASE_URL is not set")
+            raise StoreError("DATABASE_URL is not set")
         try:
             # prepare_threshold=None: transaction poolers don't support prepared statements
             async with await psycopg.AsyncConnection.connect(
@@ -72,7 +76,7 @@ class DocumentStore:
         except psycopg.Error as e:
             # Driver messages name the host and user, so keep them out of responses.
             logger.exception("Database error")
-            raise Exception("Database error, see the server log") from e
+            raise StoreError("Database error, see the server log") from e
 
     async def save(self, user_id: str, document_id: str, filename: str, size: int,
                    embed_model: str, chunks: List[Tuple[Optional[int], str]],

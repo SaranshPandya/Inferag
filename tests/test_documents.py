@@ -206,6 +206,20 @@ def test_login_off_separates_browsers(env, monkeypatch):
     assert client.get("/documents", headers={"X-Session-Id": str(uuid4())}).json() == []
 
 
+def test_browsers_can_read_errors(env, monkeypatch):
+    client, service, _ = env
+    origin = {"Origin": "https://inferproject.com"}
+    service.document_store.database_url = None
+    response = client.get("/documents", headers=origin)
+    assert (response.status_code, response.json()["detail"]) == (503, "DATABASE_URL is not set")
+    assert response.headers["access-control-allow-origin"] == "*"
+
+    monkeypatch.setattr(service, "document_store", None)
+    response = client.get("/documents", headers=origin)
+    assert (response.status_code, response.json()["detail"]) == (500, "Internal server error")
+    assert response.headers["access-control-allow-origin"] == "*"
+
+
 def test_openrouter_errors_are_reported(env):
     client, service, _ = env
     service.llm_client.session = httpx.AsyncClient(transport=httpx.MockTransport(
