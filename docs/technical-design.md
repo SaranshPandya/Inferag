@@ -1,6 +1,6 @@
 # Decision recall: technical design
 
-Status: proposal, nothing here is built yet. Read this first, then
+Status: the first version and a demo are built, but it hasn't run with a real model yet. Read this first, then
 [architecture.md](architecture.md) for how the parts fit together and why.
 
 ## 1. The problem
@@ -225,14 +225,14 @@ Rules the application keeps:
 ### 5.1 Splitting into passages
 
 Split on Markdown headings and blank lines, without overlap. Each passage keeps its nearest
-heading. The hash is SHA-256 of the text with whitespace collapsed, so reflowing a paragraph
-isn't a change. PDF and DOCX can follow through the existing `extract_file`.
+heading. The hash is SHA-256 of the heading and text with whitespace collapsed, so reflowing a
+paragraph isn't a change, but moving it under another heading is. PDF and DOCX can follow through the existing `extract_file`.
 
 ### 5.2 Comparing two versions
 
 1. Pair passages with equal hashes. These are unchanged and aren't stored.
-2. Pair the rest within the same heading by `difflib` similarity, best first, if at least 0.6.
-   These are **modified**.
+2. Pair the rest by `difflib` similarity if at least 0.6, those under the same heading first,
+   then the most similar. These are **modified**.
 3. Leftover old passages are **removed**; leftover new ones are **added**.
 
 Pairing only helps show the change and swap evidence. If a rewrite is paired badly it becomes
@@ -243,7 +243,8 @@ tune on real documents.
 
 Creating a recall runs in one transaction:
 
-1. Find each pair of (version seen, governing version) among the source's decisions.
+1. Find each pair of (version seen, governing version) among the source's decisions, and of
+   (version seen, newest version), used to count who saw the rule that changed.
 2. Compare the pairs that have no stored diff yet.
 3. Insert the outdated decisions, with one of two match types:
    - **direct**: a passage the decision saw was modified, removed or retracted.
@@ -313,6 +314,9 @@ replayed in two arms, three times each by default:
 The corrected evidence is the original list with modified passages swapped, removed ones
 dropped and added ones appended. Evidence from other sources stays as it was.
 
+The prompt is rebuilt by `build_prompt` in `inferag/recall/replay.py`. Agents should build theirs
+with it too; otherwise a replay asks a slightly different question.
+
 Every call uses the recorded model, instructions, input and output schema, with temperature 0
 where supported, and **no tools**. Tool results from the original run are part of `input`.
 Nothing is sent, paid or written outside Inferag.
@@ -345,6 +349,7 @@ few items, commits, calls the model with no transaction open, then saves the res
 WITH next AS MATERIALIZED (            -- a plain subquery can claim more than the limit
     SELECT decision_id FROM inferag.recall_items
     WHERE owner_id = %(owner)s AND recall_id = %(recall)s AND status = 'pending'
+      AND (match = 'direct' OR %(include_possible)s)
       AND attempts < 3 AND (leased_until IS NULL OR leased_until < now())
     ORDER BY match, decision_id        -- 'direct' sorts before 'possible'
     LIMIT %(limit)s FOR UPDATE SKIP LOCKED
@@ -381,6 +386,7 @@ Same login as today. An id belonging to someone else returns 404.
 | `POST /recalls` | Find affected decisions; makes no model calls |
 | `GET /recalls/{id}` | Counts by match, status and verdict |
 | `GET /recalls/{id}/items?status=changed` | Results, in pages |
+| `GET /recalls/{id}/items/{decision_id}` | One result, with what changed and every run |
 | `POST /recalls/{id}/replay` | Process the next few items |
 | `POST /recalls/{id}/items/{decision_id}/review` | Record `fix` or `keep`, and a note |
 
@@ -430,7 +436,7 @@ Each decision gets its own status, so one bad entry doesn't reject the batch:
 POST /recalls
 {"source": "refund-policy", "reason": "Window reduced to 30 days"}
 
-201 {"id": 5, "direct": 80, "possible": 0, "model_calls": 480}
+201 {"id": 5, "decisions": 200, "saw_changed": 120, "direct": 80, "possible": 0, "model_calls": 480, "model_calls_possible": 0}
 
 POST /recalls/5/replay
 {"limit": 5, "include_possible": false}
@@ -438,24 +444,24 @@ POST /recalls/5/replay
 200 {"processed": 5, "remaining": 75}
 ```
 
-The caller repeats `replay` until `remaining` is 0. `possible` items are left out unless asked
+The caller repeats `replay` until `remaining` is 0. If `processed` is 0 while some remain,
+another request holds them, so wait a little. `possible` items are left out unless asked
 for, since a broad addition can match every decision that used the source.
 
-## 7. Changes to the code
+## 7. The code
 
-| File | Change |
+| File | What it does |
 |---|---|
-| `inferag/storage/database.py` | New: the connection and schema setup now inside `DocumentStore`, shared by both stores |
-| `inferag/storage/recall_store.py` | New: SQL for sections 4 and 5 |
-| `inferag/recall/passages.py` | New: splitting and comparing; no database or network |
-| `inferag/recall/replay.py` | New: builds prompts, swaps evidence, classifies results |
-| `inferag/recall/service.py` | New: runs the steps in order |
-| `inferag/api/routes/recall.py` | New: the endpoints |
-| `inferag/agents/openrouter_client.py` | Add a call that returns the model and provider used; `chat` returns only the message |
-| `pyproject.toml` | Add `jsonschema`, to check outputs |
+| `inferag/storage/database.py` | Connections and tables, shared by both stores |
+| `inferag/storage/recall_store.py` | SQL for sections 4 and 5 |
+| `inferag/recall/passages.py` | Splitting and comparing; no database or network |
+| `inferag/recall/replay.py` | Builds prompts, swaps evidence, classifies results |
+| `inferag/recall/service.py` | Runs the steps in order |
+| `inferag/api/routes/recall.py` | The endpoints |
+| `inferag/agents/openrouter_client.py` | `decide` returns a structured answer with the model and provider used |
+| `demo/` | The demo in section 9 |
 
-`chat` already lets a caller override the model and pass a response format. Replay must raise
-errors, unlike `InferagService.search`, which returns some failures as answer text. A failure
+Replay must raise errors, unlike `InferagService.search`, which returns some failures as answer text. A failure
 recorded as an answer would look like a changed decision.
 
 ## 8. Testing
@@ -471,19 +477,18 @@ Tests follow the existing pattern: a real Postgres, and only OpenRouter's HTTP A
 
 ### What has been checked so far
 
-The SQL in this document ran on Postgres 16 with made-up data. The funnel to 80, backdating,
-additions, retraction, skipping settled items, separate claims, lease expiry, the attempt limit
-and owner separation gave the expected results. Finding 10,000 affected among 100,000 decisions,
+The tests cover the list above, and the demo passes with the simulated model. **Nothing has run
+against a real model yet**, so how reliable replay is remains unknown. Finding 10,000 affected among 100,000 decisions,
 with 500,000 evidence rows, took 1.0 and 2.6 seconds in two runs on a development container.
-Comparing, replay and the API are untested because they don't exist yet.
 
 ## 9. The demo
 
-One script creates 200 support decisions from a fixed seed, changes the policy, and runs the
-recall. The orders follow a simple rule, so the right answer for each is known in advance.
+A made-up support agent makes 200 decisions from a fixed seed. You change the policy on a page
+and watch the recall; `python -m demo.check` does the same without the page and measures it. The orders follow a simple rule, so the right answer for each is known in advance.
 
-- **Offline:** a fake model that applies the rule, for tests and repeatable demos.
-- **Live:** a real model through OpenRouter, for honest results.
+- **Offline:** a simulated model that applies the rule, for tests and repeatable demos.
+- **Live:** a real model through OpenRouter, for honest results. About 680 calls: 200 for the
+  agent and 480 for the recheck.
 
 | Check | Target |
 |---|---|
@@ -496,6 +501,8 @@ The live targets are goals, not predictions. If they're missed, that is the most
 thing the demo can teach.
 
 ## 10. Build order
+
+All five steps are done; the live run is next.
 
 1. **Sources:** versions, passages, comparing.
 2. **Decisions:** logging, with retries and conflicts.
@@ -513,4 +520,4 @@ potential customers.
 2. How often do real agents make decisions in one call? Multi-step runs need a different replay.
 3. Is the `fix` list enough, or is it only useful if it opens a ticket somewhere?
 4. How does this compare in practice with ZizkaDB, the closest open-source project found? It
-   hasn't been tried yet, and should be before step 4.
+   hasn't been tried yet.

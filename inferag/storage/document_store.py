@@ -1,40 +1,6 @@
-import logging
-from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
-import psycopg
-from psycopg.rows import dict_row
-
-logger = logging.getLogger(__name__)
-
-# A schema of its own keeps these tables apart from the frontend's. Row level
-# security without policies also blocks Supabase's public Data API from them.
-SCHEMA = """
-CREATE EXTENSION IF NOT EXISTS vector;
-CREATE SCHEMA IF NOT EXISTS inferag;
-CREATE TABLE IF NOT EXISTS inferag.documents (
-    user_id TEXT NOT NULL,
-    id TEXT NOT NULL,
-    filename TEXT NOT NULL,
-    size INTEGER NOT NULL,
-    embed_model TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (user_id, id)
-);
-CREATE TABLE IF NOT EXISTS inferag.chunks (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    document_id TEXT NOT NULL,
-    page INTEGER,
-    content TEXT NOT NULL,
-    embedding vector NOT NULL,
-    FOREIGN KEY (user_id, document_id)
-        REFERENCES inferag.documents (user_id, id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS chunks_document ON inferag.chunks (user_id, document_id);
-ALTER TABLE inferag.documents ENABLE ROW LEVEL SECURITY;
-ALTER TABLE inferag.chunks ENABLE ROW LEVEL SECURITY;
-"""
+from inferag.storage.database import Database
 
 DOCUMENT_QUERY = """
 SELECT d.id, d.filename, d.size, d.embed_model, d.created_at, COUNT(c.id) AS chunks
@@ -44,39 +10,8 @@ WHERE d.user_id = %s
 """
 
 
-class StoreError(Exception):
-    """The database can't be used; the message is safe to show to the user."""
-
-
-class DocumentStore:
+class DocumentStore(Database):
     """Each user's documents, chunks and embeddings, in Postgres with pgvector."""
-
-    def __init__(self, database_url: Optional[str]):
-        self.database_url = database_url
-        self._schema_ready = False
-
-    @asynccontextmanager
-    async def _connect(self):
-        """Open a connection and run the block in one transaction."""
-        if not self.database_url:
-            raise StoreError("DATABASE_URL is not set")
-        try:
-            # prepare_threshold=None: transaction poolers don't support prepared statements
-            async with await psycopg.AsyncConnection.connect(
-                self.database_url, row_factory=dict_row, prepare_threshold=None,
-                connect_timeout=10,
-            ) as db:
-                if not self._schema_ready:
-                    async with db.transaction():
-                        # Several instances can start at once.
-                        await db.execute("SELECT pg_advisory_xact_lock(724186)")
-                        await db.execute(SCHEMA)
-                    self._schema_ready = True
-                yield db
-        except psycopg.Error as e:
-            # Driver messages name the host and user, so keep them out of responses.
-            logger.exception("Database error")
-            raise StoreError("Database error, see the server log") from e
 
     async def save(self, user_id: str, document_id: str, filename: str, size: int,
                    embed_model: str, chunks: List[Tuple[Optional[int], str]],

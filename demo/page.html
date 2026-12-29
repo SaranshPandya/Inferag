@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decision recall demo</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f6f6f4, #111111);
+  --surface: light-dark(#ffffff, #191919);
+  --text: light-dark(#191919, #efefef);
+  --muted: light-dark(#666666, #9c9c9c);
+  --line: light-dark(#dededb, #333333);
+  --bar: light-dark(#257de0, #338ced);
+  --track: light-dark(#eeeeec, #262626);
+  --removed: light-dark(#fbe3e0, #4a2320);
+  --added: light-dark(#dcf1e0, #1d3d26);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+main { max-width: 1000px; margin: 0 auto; padding: 32px 16px 64px; }
+h1 { font-size: 28px; line-height: 1.2; margin: 0 0 8px; }
+h2 { font-size: 18px; margin: 0 0 12px; }
+p { margin: 0 0 12px; }
+section { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin-top: 16px; }
+[hidden] { display: none !important; }
+.muted { color: var(--muted); }
+.small { font-size: 14px; }
+input { font: inherit; color: inherit; background: var(--page); border: 1px solid var(--muted); border-radius: 6px; padding: 4px 8px; }
+#days { width: 76px; }
+button { font: inherit; color: inherit; background: none; border: 1px solid var(--muted); border-radius: 6px; padding: 8px 14px; cursor: pointer; }
+button.primary { background: var(--text); color: var(--surface); border-color: var(--text); }
+button[aria-pressed=true] { background: var(--text); color: var(--surface); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+.rule { font-size: 18px; line-height: 2; }
+.step { display: grid; grid-template-columns: 270px 1fr 44px; gap: 12px; align-items: center; padding: 6px 0; }
+.track { background: var(--track); height: 20px; border-radius: 0 4px 4px 0; }
+.fill { background: var(--bar); height: 100%; width: 0; border-radius: 0 4px 4px 0; transition: width .5s; }
+.count { font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 12px 8px 0; border-top: 1px solid var(--line); white-space: nowrap; }
+th { font-weight: 500; color: var(--muted); font-size: 14px; border-top: 0; }
+td button { border: 0; padding: 0; text-decoration: underline; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 12px 0; }
+.pair > div { border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+.answer { font-size: 20px; font-weight: 600; }
+del { background: var(--removed); } ins { background: var(--added); text-decoration: none; font-weight: 600; }
+dialog { width: min(680px, calc(100vw - 32px)); background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 24px; }
+dialog::backdrop { background: rgb(0 0 0 / .5); }
+@media (max-width: 640px) { .step { grid-template-columns: 1fr 44px; } .step .track { grid-column: 1 / -1; grid-row: 2; } .pair { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { .fill { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>The policy changed. Which past decisions need to change?</h1>
+  <p class="muted">A store's support agent made 200 decisions using a policy with a <span id="old-days"></span>-day refund window. The policy then changed, but the agent kept using its old copy.</p>
+  <p class="muted small" id="model"></p>
+
+  <section>
+    <h2>1. Correct the policy</h2>
+    <form id="change">
+      <p class="rule">Customers can return an item for a full refund within
+        <input id="days" type="number" min="1" max="365" required aria-label="Refund window in days"> days of delivery, starting
+        <input id="date" type="date" min="2026-01-01" max="2026-12-31" required aria-label="Date the rule took effect">.</p>
+      <button class="primary" id="find">Find affected decisions</button>
+    </form>
+  </section>
+
+  <section id="funnel" hidden>
+    <h2>2. Narrow it down</h2>
+    <div id="steps"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="recheck"></button>
+      <span class="muted small" id="progress" role="status"></span>
+    </div>
+  </section>
+
+  <section id="results" hidden>
+    <h2>3. Review what would change</h2>
+    <div class="row" id="filters"></div>
+    <div class="scroll" style="margin-top:12px">
+      <table>
+        <thead><tr><th>Ticket</th><th>Date</th><th>Item</th><th>Delivered</th><th>Agent decided</th><th>With the right policy</th><th>Review</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p class="muted" id="empty" hidden>Nothing here.</p>
+  </section>
+  <p id="error" role="alert"></p>
+</main>
+
+<dialog id="detail" aria-labelledby="detail-title">
+  <h2 id="detail-title"></h2>
+  <p id="detail-case" class="muted"></p>
+  <div class="pair">
+    <div><div class="muted small">The agent decided</div><div class="answer" id="before"></div></div>
+    <div><div class="muted small">With the right policy</div><div class="answer" id="after"></div></div>
+  </div>
+  <p class="small muted" style="margin:0">What changed in the policy</p>
+  <div id="diff" style="margin-bottom:12px"></div>
+  <p class="small muted" id="runs"></p>
+  <div class="row"><button class="primary" id="fix">Fix this one</button><button id="keep">Keep as it was</button><button id="close">Close</button></div>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const LABELS = {changed: 'Would change', unchanged: 'Same result', uncertain: 'Uncertain', unreproducible: "Can't be reproduced", failed: 'Failed'};
+let demo, recall, items = [], filter = 'changed', open;
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  if (!response.ok) {
+    const {detail} = await response.json().catch(() => ({}));
+    throw new Error(typeof detail === 'string' ? detail : `Request failed (${response.status})`);
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+async function guard(button, work) {
+  $('error').textContent = '';
+  button.disabled = true;
+  try { await work(); } catch (e) { $('error').textContent = `Something went wrong: ${e.message}`; }
+  button.disabled = false;
+}
+
+function element(tag, text, parent) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  parent?.append(node);
+  return node;
+}
+
+function setStep(index, label, count, total) {
+  let step = $('steps').children[index];
+  if (!step) {
+    step = element('div', undefined, $('steps'));
+    step.className = 'step';
+    element('div', undefined, step);
+    element('div', undefined, step).className = 'track';
+    element('div', undefined, step.children[1]).className = 'fill';
+    element('div', undefined, step).className = 'count';
+    step.offsetWidth; // so the first change is animated
+  }
+  step.children[0].textContent = label;
+  step.children[2].textContent = count;
+  step.querySelector('.fill').style.width = `${100 * count / total}%`;
+}
+
+const describe = output => !output ? 'No clear answer' : output.approved ? `Refund $${output.refund}` : 'No refund';
+
+$('change').onsubmit = event => {
+  event.preventDefault();
+  guard($('find'), async () => {
+    $('results').hidden = true;
+    $('steps').replaceChildren();
+    $('progress').textContent = '';
+    const path = `/sources/${demo.source}`;
+    // Each try replaces the last one, so only the original stays valid.
+    for (const version of (await api(path)).versions)
+      if (version.number > 1 && !version.retracted_at) await api(`${path}/versions/${version.number}/retract`, {});
+    await api(`${path}/versions`, {
+      content: demo.policy.replace(`within ${demo.old_days} days`, `within ${$('days').valueAsNumber} days`),
+      effective_from: `${$('date').value}T00:00:00Z`});
+    recall = await api('/recalls', {source: demo.source, reason: `${$('days').value} days from ${$('date').value}`});
+    $('funnel').hidden = false;
+    setStep(0, 'All decisions', recall.decisions, recall.decisions);
+    setStep(1, 'Saw the rule that changed', recall.saw_changed, recall.decisions);
+    setStep(2, 'Should have used the new rule', recall.direct, recall.decisions);
+    $('recheck').hidden = !recall.direct;
+    $('recheck').textContent = `Recheck ${recall.direct} decisions`;
+    $('progress').textContent = recall.direct ? `${recall.model_calls} model calls` : 'No decision is affected by this change.';
+  });
+};
+
+$('recheck').onclick = () => guard($('recheck'), async () => {
+  $('find').disabled = true;
+  try {
+    for (let left = recall.direct; left;) {
+      const step = await api(`/recalls/${recall.id}/replay`, {limit: 10});
+      left = step.remaining;
+      $('progress').textContent = `${recall.direct - left} of ${recall.direct} rechecked`;
+      if (left && !step.processed) await new Promise(done => setTimeout(done, 5000));
+    }
+    items = (await api(`/recalls/${recall.id}/items?limit=200`)).items;
+    setStep(3, 'Would come out differently', items.filter(i => i.status === 'changed').length, recall.decisions);
+    $('recheck').hidden = true;
+    filter = 'changed';
+    showItems();
+    $('results').hidden = false;
+  } finally { $('find').disabled = false; }
+});
+
+function showItems() {
+  $('filters').replaceChildren();
+  for (const [status, label] of Object.entries(LABELS)) {
+    const count = items.filter(i => i.status === status).length;
+    if (!count && status !== 'changed') continue;
+    const button = element('button', `${label} (${count})`, $('filters'));
+    button.setAttribute('aria-pressed', status === filter);
+    button.onclick = () => { filter = status; showItems(); };
+  }
+  const shown = items.filter(i => i.status === filter);
+  $('rows').replaceChildren(...shown.map(item => {
+    const row = document.createElement('tr');
+    const link = element('button', item.external_id, element('td', undefined, row));
+    link.onclick = () => guard(link, () => showDetail(item));
+    element('td', new Date(item.occurred_at).toLocaleDateString('en-GB', {day: 'numeric', month: 'short', timeZone: 'UTC'}), row);
+    element('td', item.input.item, row);
+    element('td', `${item.input.days_since_delivery} days before`, row);
+    element('td', describe(item.output), row);
+    element('td', describe(item.new_output), row);
+    element('td', item.verdict ? {fix: 'Fix', keep: 'Keep'}[item.verdict] : '–', row);
+    return row;
+  }));
+  $('empty').hidden = shown.length > 0;
+}
+
+function showDiff(before, after, parent) {
+  const [a, b] = [before, after].map(p => p ? p.content.split(/\s+/) : []);
+  let start = 0, end = 0;
+  while (start < Math.min(a.length, b.length) && a[start] === b[start]) start++;
+  while (end < Math.min(a.length, b.length) - start && a.at(-1 - end) === b.at(-1 - end)) end++;
+  const line = element('div', undefined, parent);
+  line.append(a.slice(0, start).join(' ') + ' ');
+  for (const [tag, words] of [['del', a], ['ins', b]]) {
+    const text = words.slice(start, words.length - end).join(' ');
+    if (text) { element(tag, text, line); line.append(' '); }
+  }
+  line.append(end ? a.slice(-end).join(' ') : '');
+}
+
+async function showDetail(item) {
+  const detail = await api(`/recalls/${recall.id}/items/${item.decision_id}`);
+  open = item;
+  $('detail-title').textContent = `${item.external_id}: ${item.input.item}, $${item.input.price}`;
+  $('detail-case').textContent = `Refund asked for ${item.input.days_since_delivery} days after delivery.`;
+  $('before').textContent = describe(item.output);
+  $('after').textContent = describe(item.new_output);
+  $('diff').replaceChildren();
+  detail.changes.forEach(change => showDiff(change.old, change.new, $('diff')));
+  const same = (arm, answer) => detail.runs.filter(r => r.arm === arm && describe(r.output) === describe(answer)).length;
+  const total = detail.runs.length / 2;
+  $('runs').textContent = item.status === 'failed' ? `The recheck failed: ${item.error}`
+    : `Asked again with the old policy, the model repeated its decision ${same('old', item.output)} of ${total} times. `
+      + (item.new_output ? `With the right policy, it gave the new answer ${same('new', item.new_output)} of ${total} times.` : 'With the right policy, its answers differed.');
+  $('detail').showModal();
+}
+
+for (const verdict of ['fix', 'keep']) $(verdict).onclick = () => guard($(verdict), async () => {
+  try {
+    await api(`/recalls/${recall.id}/items/${open.decision_id}/review`, {verdict});
+    open.verdict = verdict;
+    showItems();
+  } finally { $('detail').close(); }
+});
+$('close').onclick = () => $('detail').close();
+
+guard($('find'), async () => {
+  demo = await api('/demo');
+  $('old-days').textContent = demo.old_days;
+  $('days').value = demo.new_days;
+  $('date').value = demo.date;
+  $('model').textContent = demo.live ? `Made-up cases, decided by a real model: ${demo.model}.`
+    : 'Made-up cases and a simulated model that always follows the policy. This shows how recall works, not how reliable a real model is.';
+});
+</script>
+</body>
+</html>

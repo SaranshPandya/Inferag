@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -55,13 +56,42 @@ class OpenRouterClient:
         if system_prompt:
             messages.insert(0, {"role": "system", "content": system_prompt})
 
-        data = await self._post(
-            "/chat/completions", {"model": self.model, "messages": messages, **options}
-        )
+        data = await self._complete({"model": self.model, "messages": messages, **options})
+        return data["choices"][0]["message"]
+
+    async def _complete(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        data = await self._post("/chat/completions", payload)
         choice = data["choices"][0]
         if choice.get("error"):
             raise Exception(f"OpenRouter error: {choice['error'].get('message')}")
-        return choice["message"]
+        return data
+
+    async def decide(self, model: str, instructions: str, prompt: str,
+                     output_schema: Dict[str, Any]) -> Dict[str, Any]:
+        """Return a JSON answer, with the model and provider that gave it.
+
+        Never pass tools here: replaying a decision must not repeat its actions.
+        """
+        data = await self._complete({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "decision", "strict": True, "schema": output_schema},
+            },
+        })
+        try:
+            output = json.loads(data["choices"][0]["message"].get("content") or "")
+        except ValueError as e:
+            raise Exception("The model didn't answer with JSON") from e
+        return {
+            "output": output, "model": data.get("model") or model,
+            "provider": data.get("provider"),
+        }
 
     async def embed(self, texts: List[str]) -> List[List[float]]:
         data = await self._post("/embeddings", {"model": self.embed_model, "input": texts})

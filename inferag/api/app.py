@@ -10,10 +10,11 @@ from inferag.agents.schemas import (
     DocumentInfo, UploadError, UploadResponse
 )
 from inferag.api.auth import current_user
+from inferag.api.routes import recall
 from inferag.core.inferag_service import InferagService
 from inferag.extraction.file_extractor import ExtractionError
 from inferag.settings import MAX_UPLOAD_MB
-from inferag.storage.document_store import StoreError
+from inferag.storage.database import StoreError
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ app.add_middleware(
 )
 
 inferag_service = InferagService()
+app.include_router(recall.router)
 
 @app.exception_handler(StoreError)
 async def store_error(request, error):
@@ -56,7 +58,10 @@ async def root():
             "documents": "/documents",
             "search": "/search",
             "qna": "/qna",
-            "extract": "/extract"
+            "extract": "/extract",
+            "sources": "/sources/{key}",
+            "decisions": "/decisions",
+            "recalls": "/recalls"
         }
     }
 
@@ -164,3 +169,4 @@ async def health_check():
 @app.on_event("shutdown")
 async def shutdown_event():
     await inferag_service.close()
+    await recall.recall_service.llm_client.close()

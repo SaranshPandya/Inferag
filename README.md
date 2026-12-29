@@ -38,6 +38,25 @@ It deletes the `inferag` schema there, so never point it at real data.
 Import the repository and add the settings above. Use the database's pooled
 connection string (Supabase: the transaction pooler, port 6543).
 
+## Decision recall demo
+
+When a policy changes, decision recall finds the past AI decisions that relied on the old
+one, and rechecks which would come out differently. The demo has a made-up support agent
+with 200 decisions. With the database from "Run locally" running:
+
+```sh
+poetry run python -m demo         # open http://localhost:8002
+poetry run python -m demo.check   # the same without the page, with pass or fail
+```
+
+Both use a simulated model that is free and always follows the policy. Add `--live` to use
+`OPENROUTER_MODEL` instead, which must support structured outputs. That makes about 680 calls,
+so check the price first. The demo only replaces its own rows in the database.
+
+The API is described in [docs/technical-design.md](docs/technical-design.md), and the reasons
+behind it in [docs/architecture.md](docs/architecture.md). It needs login turned on, and isn't
+ready for real customer data.
+
 ## Usage
 
 With login on, send the user's Supabase access token as `Authorization: Bearer <token>`.

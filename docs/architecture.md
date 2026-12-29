@@ -1,6 +1,7 @@
 # Decision recall: architecture
 
-Status: proposal, nothing here is built yet. [technical-design.md](technical-design.md) has the
+Status: the first version and a demo are built, but it hasn't run with a real model yet.
+[technical-design.md](technical-design.md) has the
 terms, tables, algorithms and API this document refers to.
 
 ## 1. Overview
@@ -145,7 +146,7 @@ Decisions can contain customer data, which makes this more sensitive than Infera
 | One owner sees another's data | `owner_id` in every query and every foreign key; tests for each endpoint |
 | Replay repeats an action | No tools are ever sent; replay has no other way to reach outside |
 | A poisoned source steers a replay | It can sway the answer but not act; the output must match the schema and a person reviews changes |
-| Anyone can write with login off | Refuse the recall endpoints when `AUTH_DISABLED=true`, except in local development |
+| Anyone can write with login off | The recall endpoints refuse every request when `AUTH_DISABLED=true` |
 | Personal data reaches a model provider | Replays go to OpenRouter; say so clearly, and offer the customer's own endpoint later |
 | Sensitive data in logs | Log ids and counts, never inputs, outputs or passages |
 | Runaway cost | Call count shown first, small batches, at most 5 runs per arm |
