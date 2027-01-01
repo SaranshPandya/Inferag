@@ -22,6 +22,17 @@ class SearchResponse(BaseModel):
     response_time: float = 0
     error: Optional[str] = None
 
+class ConversationTurn(BaseModel):
+    query: str
+    answer: str
+
+class StreamRequest(BaseModel):
+    query: str = Field(min_length=1)
+    web_search: bool = False
+    document_ids: Optional[List[str]] = None  # None searches all documents
+    max_results: int = Field(10, ge=1, le=20)
+    history: List[ConversationTurn] = Field([], max_length=50)  # oldest first
+
 class QnARequest(BaseModel):
     query: str
     web_search: bool = False

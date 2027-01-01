@@ -1,12 +1,22 @@
-from typing import List, Dict, Any, Optional
+import logging
+import re
+import time
+from typing import Any, AsyncIterator, Dict, List, Optional
 import httpx
 from inferag.core.base import BaseSearchEngine
 from inferag.search.engines.openrouter_engine import OpenRouterSearchEngine
 from inferag.search.engines.searxng_engine import SearXNGEngine
-from inferag.agents.openrouter_client import OpenRouterClient
+from inferag.agents.openrouter_client import OpenRouterClient, format_sources
 from inferag.retrieval.document_retriever import DocumentRetriever
 from inferag.settings import DATABASE_URL, SEARCH_TIMEOUT, SEARXNG_URL
 from inferag.storage.document_store import DocumentStore
+
+logger = logging.getLogger(__name__)
+
+# Enough to follow a conversation without letting the prompt grow without limit.
+MAX_HISTORY_TURNS = 6
+MAX_HISTORY_CHARACTERS = 2000
+NO_DOCUMENTS = "No documents to answer from. Upload a file or turn on web search."
 
 
 class InferagService:
@@ -29,35 +39,13 @@ class InferagService:
                     document_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         
         try:
-            search_results = await self.document_retriever.retrieve(
-                query, top_k=max_results, user_id=user_id, document_ids=document_ids
+            formatted_results = await self._find_sources(
+                query, user_id, max_results, web_search, document_ids,
+                include_domains=include_domains, exclude_domains=exclude_domains
             )
-            if web_search:
-                search_results += await self.search_engine.search(
-                    query, max_results=max_results,
-                    include_domains=include_domains, exclude_domains=exclude_domains
-                )
-            
-            formatted_results = []
-            for result in search_results:
-                is_document = "document_id" in result.metadata
-                formatted_result = {
-                    "source": "document" if is_document else "web",
-                    "title": result.title,
-                    "url": result.url,
-                    "content": result.content,
-                    "score": result.score,
-                }
-                if is_document:
-                    formatted_result["document_id"] = result.metadata["document_id"]
-                    formatted_result["page"] = result.metadata["page"]
-                else:
-                    formatted_result["published_date"] = result.metadata.get("publishedDate")
-                
-                if include_raw_content:
-                    formatted_result["raw_content"] = result.content
-                
-                formatted_results.append(formatted_result)
+            if include_raw_content:
+                for result in formatted_results:
+                    result["raw_content"] = result["content"]
             
             response_data = {
                 "query": query,
@@ -76,7 +64,7 @@ class InferagService:
                     response_data["answer"] = answer
                     
                     follow_up_questions = await self._generate_follow_up_questions(
-                        query, answer
+                        query, answer, formatted_results
                     )
                     response_data["follow_up_questions"] = follow_up_questions
                     
@@ -84,11 +72,7 @@ class InferagService:
                     response_data["answer"] = f"Error generating answer: {str(e)}"
             
             elif include_answer:
-                response_data["answer"] = (
-                    "No results found." if web_search else
-                    "No documents to answer from. Upload files to /documents "
-                    "or set web_search to true."
-                )
+                response_data["answer"] = "No results found." if web_search else NO_DOCUMENTS
             
             return response_data
             
@@ -103,27 +87,109 @@ class InferagService:
                 "response_time": 0
             }
     
-    async def _generate_follow_up_questions(self, original_query: str, 
-                                          answer: str) -> List[str]:
-        try:
-            prompt = (
-                f"Based on the original query '{original_query}' and this answer:\n\n"
-                f"{answer}\n\n"
-                f"Generate 3 relevant follow-up questions that a user might ask. "
-                f"Return only the questions, one per line, without numbering."
+    async def _find_sources(self, query: str, user_id: str, max_results: int,
+                            web_search: bool, document_ids: Optional[List[str]],
+                            **web_options) -> List[Dict[str, Any]]:
+        search_results = await self.document_retriever.retrieve(
+            query, top_k=max_results, user_id=user_id, document_ids=document_ids
+        )
+        if web_search:
+            search_results += await self.search_engine.search(
+                query, max_results=max_results, **web_options
             )
-            
-            response = await self.llm_client.chat(prompt)
-            questions = [
-                q.strip() for q in (response.get("content") or "").split("\n")
-                if q.strip() and not q.strip().startswith(("1.", "2.", "3.", "-", "*"))
-            ]
-            
-            return questions[:3]
-            
+
+        sources = []
+        for result in search_results:
+            is_document = "document_id" in result.metadata
+            source = {
+                "source": "document" if is_document else "web",
+                "title": result.title,
+                "url": result.url,
+                "content": result.content,
+                "score": result.score,
+            }
+            if is_document:
+                source["document_id"] = result.metadata["document_id"]
+                source["page"] = result.metadata["page"]
+            else:
+                source["published_date"] = result.metadata.get("publishedDate")
+            sources.append(source)
+        return sources
+
+    async def stream_answer(self, query: str, user_id: str,
+                            history: List[Dict[str, str]], max_results: int = 10,
+                            web_search: bool = False,
+                            document_ids: Optional[List[str]] = None
+                            ) -> AsyncIterator[Dict[str, Any]]:
+        """Yield events: sources, then deltas of the answer, done, follow_ups."""
+        start_time = time.time()
+        # Citation numbers in earlier answers point at other sources.
+        history = [
+            {
+                "query": turn["query"][:MAX_HISTORY_CHARACTERS],
+                "answer": re.sub(r"\s*\[\d+\]", "", turn["answer"])[:MAX_HISTORY_CHARACTERS],
+            }
+            for turn in history[-MAX_HISTORY_TURNS:]
+        ]
+        search_query = await self._standalone_query(query, history) if history else query
+        sources = await self._find_sources(
+            search_query, user_id, max_results, web_search, document_ids
+        )
+        yield {"type": "sources", "results": sources}
+
+        answer = ""
+        if sources:
+            async for text in self.llm_client.stream_answer_from_sources(query, sources, history):
+                answer += text
+                yield {"type": "delta", "text": text}
+            if not answer:
+                raise Exception("The model returned an empty answer")
+        else:
+            yield {"type": "delta", "text": "No results found." if web_search else NO_DOCUMENTS}
+        yield {"type": "done", "response_time": time.time() - start_time}
+
+        if sources:
+            questions = await self._generate_follow_up_questions(query, answer, sources, history)
+            yield {"type": "follow_ups", "questions": questions}
+
+    async def _standalone_query(self, query: str, history: List[Dict[str, str]]) -> str:
+        """Rewrite a question like "why did it drop?" so it can be searched for."""
+        conversation = "\n\n".join(f"User: {t['query']}\nAssistant: {t['answer']}" for t in history)
+        try:
+            message = await self.llm_client.chat(
+                f"Conversation:\n\n{conversation}\n\nLatest question: {query}\n\n"
+                "Rewrite the latest question so it makes sense without the conversation, "
+                "filling in what words like \"it\" or \"that\" refer to. If it already does, "
+                "repeat it unchanged. Don't answer it. Return only the question."
+            )
+            return (message.get("content") or "").strip() or query
         except Exception:
+            # The search is worse without the rewrite, but can still work.
+            logger.exception("Could not rewrite the question")
+            return query
+
+    async def _generate_follow_up_questions(self, query: str, answer: str,
+                                            sources: List[Dict[str, Any]],
+                                            history: Optional[List[Dict[str, str]]] = None
+                                            ) -> List[str]:
+        """Suggest questions the sources can answer, so none leads to a dead end."""
+        asked = "\n".join([turn["query"] for turn in history or []] + [query])
+        try:
+            message = await self.llm_client.chat(
+                f"{format_sources(sources)}\n\nQuestions already asked:\n{asked}\n\n"
+                f"Latest answer:\n{answer}\n\n"
+                "Suggest up to 3 short follow-up questions. Only include a question if the "
+                "sources above state its answer and it hasn't been answered yet. Fewer is "
+                "fine. Return only the questions, one per line, without numbering. If there "
+                "are none, return NONE."
+            )
+        except Exception:
+            logger.exception("Could not suggest follow-up questions")
             return []
-    
+        lines = (message.get("content") or "").splitlines()
+        questions = [re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip() for line in lines]
+        return [question for question in questions if question.endswith("?")][:3]
+
     async def qna_search(self, query: str, **kwargs) -> Dict[str, Any]:
         result = await self.search(query, include_answer=True, **kwargs)
         if result.get("error"):

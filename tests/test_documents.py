@@ -53,6 +53,11 @@ def env(monkeypatch):
                 ]}
                 for i, text in enumerate(body["input"])
             ][::-1]})
+        if body.get("stream"):
+            calls.append(("stream", body))
+            chunks = [{"choices": [{"delta": {"content": text}}]} for text in ("Thirty ", "days [1].")]
+            lines = [": OPENROUTER PROCESSING"] + [f"data: {json.dumps(c)}" for c in chunks]
+            return httpx.Response(200, text="\n\n".join(lines + ["data: [DONE]", ""]))
         message = {"content": "One?\nTwo?\nThree?"}
         if body.get("tools"):
             calls.append(("web", body))
@@ -184,7 +189,7 @@ def test_bad_logins_are_rejected(env, bad):
     for method, path, body in [
         ("GET", "/documents", None), ("DELETE", "/documents/x", None),
         ("POST", "/qna", {"query": "x"}), ("POST", "/search", {"query": "x"}),
-        ("POST", "/extract", {"urls": []}),
+        ("POST", "/qna/stream", {"query": "x"}), ("POST", "/extract", {"urls": []}),
     ]:
         assert client.request(method, path, json=body, headers=headers).status_code == 401
     files = [("files", ("a.txt", b"x"))]
@@ -228,6 +233,87 @@ def test_openrouter_errors_are_reported(env):
     response = upload(client, ("a.txt", b"refund"))
     assert response.status_code == 500
     assert "No credits" in response.json()["detail"]
+
+
+def stream(client, **body):
+    response = client.post("/qna/stream", json=body)
+    assert response.status_code == 200
+    return [json.loads(line) for line in response.text.splitlines()]
+
+
+def test_stream_sends_sources_then_answer_then_follow_ups(env):
+    client, _, calls = env
+    upload(client, ("policy.txt", b"Refund within 30 days."))
+    events = stream(client, query="refund policy?")
+    assert [e["type"] for e in events] == ["sources", "delta", "delta", "done", "follow_ups"]
+    assert events[0]["results"][0]["title"] == "policy.txt"
+    assert events[1]["text"] + events[2]["text"] == "Thirty days [1]."
+    assert events[3]["response_time"] > 0
+    assert events[4]["questions"] == ["One?", "Two?", "Three?"]
+    # Suggestions are limited to what the sources say.
+    assert "Refund within 30 days." in first_prompt(calls)
+
+
+def test_stream_uses_the_conversation(env):
+    client, service, calls = env
+    upload(client, ("policy.txt", b"Refund within 30 days."), ("sea.md", b"The whale."))
+    calls.clear()
+    turns = [{"query": f"q{i}", "answer": f"a{i} [3]."} for i in range(8)]
+    stream(client, query="how long is it?", history=turns)
+
+    assert [kind for kind, _ in calls] == ["chat", "embed", "stream", "chat"]
+    assert "Latest question: how long is it?" in first_prompt(calls)
+    # The rewritten question is searched for, the original one is answered.
+    assert calls[1][1]["input"] == ["One?\nTwo?\nThree?"]
+    messages = calls[2][1]["messages"]
+    assert messages[1:3] == [
+        {"role": "user", "content": "q2"}, {"role": "assistant", "content": "a2."}
+    ]
+    assert len(messages) == 1 + 2 * 6 + 1
+    assert messages[-1]["content"].endswith("Question: how long is it?")
+
+
+def test_stream_without_documents_does_not_call_llm(env):
+    client, _, calls = env
+    events = stream(client, query="hi")
+    assert [e["type"] for e in events] == ["sources", "delta", "done"]
+    assert "No documents" in events[1]["text"]
+    assert calls == []
+
+
+@pytest.mark.parametrize("status, body, expected", [
+    (402, '{"error": {"message": "No credits"}}', "No credits"),
+    (200, 'data: {"choices": [{"delta": {"content": "Thi"}}]}\n\n'
+          'data: {"error": {"message": "Overloaded"}, "choices": []}\n\n', "Overloaded"),
+    (200, 'data: {"choices": [{"delta": {"content": "Thi"}}]}\n\n', "ended the reply early"),
+    (200, "data: [DONE]\n\n", "empty answer"),
+])
+def test_stream_failures_are_error_events(env, status, body, expected):
+    client, service, _ = env
+    upload(client, ("a.txt", b"refund"))
+    embed = service.llm_client.session._transport.handler
+    service.llm_client.session = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: embed(r) if "embeddings" in r.url.path else httpx.Response(status, text=body)
+    ))
+    events = stream(client, query="refund")
+    assert events[-1]["type"] == "error"
+    assert expected in events[-1]["detail"]
+    assert "done" not in [e["type"] for e in events]
+
+
+@pytest.mark.parametrize("reply, expected", [
+    ("1. How long?\n- Who pays?\n\nHere you go", ["How long?", "Who pays?"]),
+    ("NONE", []), ("A?\nB?\nC?\nD?", ["A?", "B?", "C?"]),
+])
+def test_follow_up_replies_are_cleaned(env, monkeypatch, reply, expected):
+    client, service, _ = env
+
+    async def chat(*args, **kwargs):
+        return {"content": reply}
+
+    upload(client, ("a.txt", b"refund"))
+    monkeypatch.setattr(service.llm_client, "chat", chat)
+    assert stream(client, query="refund")[-1]["questions"] == expected
 
 
 def test_docx_and_pdf(env):

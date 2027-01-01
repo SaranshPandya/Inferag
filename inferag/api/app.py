@@ -1,11 +1,12 @@
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+import json
 import logging
 import time
 from typing import List
 from inferag.agents.schemas import (
-    SearchRequest, SearchResponse, QnARequest, QnAResponse,
+    SearchRequest, SearchResponse, QnARequest, QnAResponse, StreamRequest,
     ExtractRequest, ExtractResponse,
     DocumentInfo, UploadError, UploadResponse
 )
@@ -56,6 +57,7 @@ async def root():
             "documents": "/documents",
             "search": "/search",
             "qna": "/qna",
+            "qna_stream": "/qna/stream",
             "extract": "/extract"
         }
     }
@@ -144,6 +146,34 @@ async def qna_search(request: QnARequest, user_id: str = Depends(current_user)):
             status_code=500,
             detail=f"QnA search failed: {str(e)}"
         )
+
+@app.post("/qna/stream")
+async def qna_stream(request: StreamRequest, user_id: str = Depends(current_user)):
+    """Answer as newline-delimited JSON events, while the answer is being written.
+
+    `sources`, any number of `delta`, `done`, then `follow_ups` if there are sources.
+    `error` can come at any point and is the last event.
+    """
+    async def events():
+        try:
+            async for event in inferag_service.stream_answer(
+                query=request.query,
+                user_id=user_id,
+                history=[turn.model_dump() for turn in request.history],
+                max_results=request.max_results,
+                web_search=request.web_search,
+                document_ids=request.document_ids
+            ):
+                yield json.dumps(event) + "\n"
+        except Exception as e:
+            # The status was already sent, so the error has to be an event.
+            logger.exception("Streaming an answer failed")
+            yield json.dumps({"type": "error", "detail": str(e)}) + "\n"
+
+    return StreamingResponse(
+        events(), media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 @app.post("/extract", response_model=ExtractResponse)
 async def extract_content(request: ExtractRequest, user_id: str = Depends(current_user)):

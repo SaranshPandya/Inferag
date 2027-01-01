@@ -57,6 +57,9 @@ curl localhost:8001/qna -H "$ID" --json '{"query": "What was Q3 revenue?"}'
 
 # Ask, using your files and the web
 curl localhost:8001/qna -H "$ID" --json '{"query": "How does our Q3 compare to the market?", "web_search": true}'
+
+# Ask a follow-up and get the answer while it is being written, as one JSON event per line
+curl -N localhost:8001/qna/stream -H "$ID" --json '{"query": "Why did it grow?", "history": [{"query": "What was Q3 revenue?", "answer": "$4.2M, up 18%."}]}'
 ```
 
 `GET /documents` lists files and `DELETE /documents/{id}` removes one. Pass
